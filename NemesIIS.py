@@ -8,13 +8,15 @@ No exploit and no payload.
 Just run it:
   python nemesiis_detection_test.py
 
-It installs its two Python libraries if missing, gets the latest public rules, runs
-the offline rule test, then (Windows only, after you type RUN) the live test:
-harmless commands from a look-alike w3wp.exe, an empty DLL, inert files, and, when
-run as Administrator, a never-started task and service. Everything is removed again.
-To change what it does, edit SETTINGS below. Needs Python 3.8+ and git.
+Nothing to pip install and no compiler or git needed: only Python 3.8+. It downloads
+the latest public rules and, for YARA, the official prebuilt yara64.exe (checksum
+verified). Then it runs the offline rule test and, on Windows after you type RUN, the
+live test: harmless commands from a look-alike w3wp.exe, an empty DLL, inert files
+and, as Administrator, a never-started task and service. Everything is removed again.
+To change what it does, edit SETTINGS below.
 """
-import csv, http.client, os, random, re, shutil, string, subprocess, sys, tempfile, time
+import csv, hashlib, http.client, io, json, os, random, re, shutil, string, subprocess
+import sys, tempfile, time, urllib.request, zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -25,23 +27,17 @@ HOLD_SECONDS = 300        # keep test files for scans (Ctrl+C skips the wait)
 IIS_PORT = 80             # local IIS for two marker requests; None = never send
 SYSTEM_CHANGES = True     # task and service test (only when run as Administrator)
 
-try:
-    import yaml
-    import yara
-except ImportError:
-    print("Installing yara-python and pyyaml...")
-    if subprocess.run([sys.executable, "-m", "pip", "install", "yara-python", "pyyaml"]).returncode:
-        sys.exit("Install failed. Run: pip install yara-python pyyaml")
-    import yaml
-    import yara
-
 HERE = Path(__file__).resolve().parent
 
+YARA_URL = ("https://github.com/VirusTotal/yara/releases/download/v4.6.0/"
+            "yara-4.6.0-2443-win64.zip")
+YARA_SHA256 = "5e7124f173ed442458429ac0f79a4db2c024cc183c595737d477a7575d81e6dc"
+
 REPOS = {
-    "watchtowr": "https://github.com/watchtowrlabs/nemesiis-cve-2026-142748-iocs",
-    "saiedatef": "https://github.com/saiedatef/CVE-2026-142748-NemesIIS-Detections",
-    "benyoungnz": "https://github.com/benyoungnz/nemesiis-iis2bleed-detection",
-    "nextron": "https://github.com/Neo23x0/signature-base",
+    "watchtowr": "watchtowrlabs/nemesiis-cve-2026-142748-iocs",
+    "saiedatef": "saiedatef/CVE-2026-142748-NemesIIS-Detections",
+    "benyoungnz": "benyoungnz/nemesiis-iis2bleed-detection",
+    "nextron": "Neo23x0/signature-base",
 }
 YARA_FILES = {
     "watchtowr": "detection-rules/yara/nemesiis_cve_2026_142748.yar",
@@ -50,6 +46,133 @@ YARA_FILES = {
     "nextron": "yara/expl_nemesiis_cve_2026_142748.yar",
 }
 SIGMA_DIRS = {"watchtowr": "detection-rules/sigma", "saiedatef": "sigma"}
+
+# ---------------------------------------------------------------- YAML reader
+# Reads the subset of YAML that these Sigma rules use, so PyYAML is not needed.
+KEY = re.compile(r"""^([^\s'"#\[{-][^:]*|-[^\s:][^:]*):(?:\s+(.*))?$""")
+
+def yaml_scalar(value):
+    value = value.strip()
+    if value.startswith("'"):
+        m = re.match(r"'((?:[^']|'')*)'\s*(?:#.*)?$", value)
+        if not m:
+            raise ValueError("cannot read " + value)
+        return m.group(1).replace("''", "'")
+    if value.startswith('"'):
+        m = re.match(r'("(?:[^"\\]|\\.)*")\s*(?:#.*)?$', value)
+        if not m:
+            raise ValueError("cannot read " + value)
+        return json.loads(m.group(1))
+    value = re.split(r"\s#", value)[0].strip()
+    if value.startswith("[") and value.endswith("]"):
+        return [yaml_scalar(v) for v in value[1:-1].split(",") if v.strip()]
+    if value[:1] in ("{", "&", "*", "!"):
+        raise ValueError("unsupported YAML: " + value)
+    if re.fullmatch(r"-?\d+", value):
+        return int(value)
+    return {"true": True, "false": False, "null": None, "~": None, "": None}.get(value, value)
+
+def indent_of(line):
+    return len(line) - len(line.lstrip(" "))
+
+def skip_blank(lines, i):
+    while i < len(lines) and (not lines[i].strip() or lines[i].lstrip().startswith("#")):
+        i += 1
+    return i
+
+def is_item(line):
+    return line.lstrip() == "-" or line.lstrip().startswith("- ")
+
+def yaml_node(lines, i):
+    """Parse the block starting at line i; return (value, next line)."""
+    i = skip_blank(lines, i)
+    indent = indent_of(lines[i])
+    result = [] if is_item(lines[i]) else {}
+    while i < len(lines) and indent_of(lines[i]) == indent:
+        text = lines[i].strip()
+        if isinstance(result, list):
+            if not is_item(lines[i]):
+                break
+            rest = text[1:].strip()
+            if KEY.match(rest):        # "- key: value" starts a map
+                lines[i] = " " * (lines[i].index("-") + 1) + lines[i].split("-", 1)[1]
+                item, i = yaml_node(lines, i)
+            elif rest:
+                item, i = yaml_scalar(rest), i + 1
+            else:
+                item, i = yaml_node(lines, i + 1)
+            result.append(item)
+        else:
+            m = KEY.match(text)
+            if not m:
+                raise ValueError("cannot read line: " + text)
+            key, rest, i = m.group(1), (m.group(2) or "").strip(), i + 1
+            if rest[:1] in ("|", ">"):     # block text
+                body = []
+                while i < len(lines) and (not lines[i].strip() or indent_of(lines[i]) > indent):
+                    body.append(lines[i].strip())
+                    i += 1
+                value = ("\n" if rest[0] == "|" else " ").join(body).strip()
+            elif rest and not rest.startswith("#"):
+                if rest[0] not in "'\"":   # unquoted text may wrap onto deeper lines
+                    while i < len(lines) and lines[i].strip() and indent_of(lines[i]) > indent:
+                        rest, i = rest + " " + lines[i].strip(), i + 1
+                value = yaml_scalar(rest)
+            else:
+                j = skip_blank(lines, i)
+                nested = j < len(lines) and (indent_of(lines[j]) > indent or
+                                             (indent_of(lines[j]) == indent and is_item(lines[j])))
+                value, i = yaml_node(lines, j) if nested else (None, j)
+            result[key] = value
+        i = skip_blank(lines, i)
+    return result, i
+
+def load_yaml_all(text):
+    docs, chunk = [], []
+    for line in text.lstrip("﻿").split("\n") + ["---"]:
+        line = line.rstrip("\r")
+        if line != "---":
+            chunk.append(line)
+            continue
+        if skip_blank(chunk, 0) < len(chunk):
+            doc, end = yaml_node(chunk, 0)
+            if skip_blank(chunk, end) < len(chunk):
+                raise ValueError("unsupported YAML layout")
+            docs.append(doc)
+        chunk = []
+    return docs
+
+# ---------------------------------------------------------------- YARA program
+def find_yara():
+    """Use yara64.exe / yara if present; on Windows, otherwise download the official one."""
+    local = HERE / "yara64.exe"
+    found = str(local) if local.exists() else shutil.which("yara64") or shutil.which("yara")
+    if found or os.name != "nt":
+        return found
+    try:
+        print("Downloading the official YARA program (about 2 MB)...")
+        data = urllib.request.urlopen(YARA_URL, timeout=60).read()
+        if hashlib.sha256(data).hexdigest() != YARA_SHA256:
+            print("!! checksum mismatch: download discarded")
+            return None
+        local.write_bytes(zipfile.ZipFile(io.BytesIO(data)).read("yara64.exe"))
+        return str(local)
+    except (OSError, KeyError, zipfile.BadZipFile) as exc:
+        print(f"!! could not get YARA: {exc}")
+        return None
+
+def yara_names(rulefile):
+    """Names of the public rules in a rule file."""
+    text = rulefile.read_text(encoding="utf-8", errors="replace")
+    found = re.findall(r"^[ \t]*((?:(?:private|global)[ \t]+)*)rule[ \t]+(\w+)", text, re.M)
+    return {name for flags, name in found if "private" not in flags}
+
+def yara_match(exe, rulefile, target):
+    res = subprocess.run([exe, str(rulefile), str(target)], capture_output=True,
+                         encoding="utf-8", errors="replace")
+    if res.returncode != 0:
+        raise OSError(res.stderr.strip() or f"yara exit code {res.returncode}")
+    return {line.split()[0] for line in res.stdout.splitlines() if line.strip()}
 
 # ---------------------------------------------------------------- inert fixtures
 Q, LS = "\u201d", "\u2028"   # curly quote and line separator that the rules look for
@@ -205,7 +328,12 @@ def load_sigma(root):
     rules = []
     for repo, sub in SIGMA_DIRS.items():
         for path in sorted((root / repo / sub).rglob("*.yml")):
-            for doc in yaml.safe_load_all(path.read_text(encoding="utf-8")):
+            try:
+                docs = load_yaml_all(path.read_text(encoding="utf-8"))
+            except (ValueError, IndexError) as exc:
+                print(f"!! {repo}: could not read {path.name}: {exc}")
+                continue
+            for doc in docs:
                 if not doc or not ("detection" in doc or "correlation" in doc):
                     continue
                 source = doc.get("logsource", {})
@@ -267,24 +395,27 @@ def offline(root, outdir):
         (outdir / name).write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
 
     all_yara, yara_hits, false_pos = set(), set(), []
-    for repo, rel in YARA_FILES.items():
+    exe = find_yara()
+    if not exe:
+        print("\n!! YARA not available: YARA rules skipped. To include them, put yara64.exe from\n"
+              f"   {YARA_URL}\n   next to this script. Sigma and live tests continue.")
+    for repo, rel in YARA_FILES.items() if exe else []:
         path = root / repo / rel
         if not path.exists():
             print(f"!! missing {path} (download failed, or the repo layout changed)")
             continue
-        compiled = yara.compile(filepath=str(path))
-        all_yara |= {(repo, r.identifier) for r in compiled if not r.is_private}
+        all_yara |= {(repo, name) for name in yara_names(path)}
         for name in [*FILES, *BENIGN_FILES]:
             try:
-                data = (outdir / name).read_bytes()
+                matched = yara_match(exe, path, outdir / name)
             except OSError as exc:
-                print(f"!! cannot read {name}: {exc} - your AV may have blocked it (check its log)")
+                print(f"!! YARA could not run {repo} on {name}: {exc} (check your AV log)")
                 continue
-            for m in compiled.match(data=data):
+            for rule in matched:
                 if name in BENIGN_FILES:
-                    false_pos.append(f"{repo}: {m.rule} on {name}")
+                    false_pos.append(f"{repo}: {rule} on {name}")
                 else:
-                    yara_hits.add((repo, m.rule))
+                    yara_hits.add((repo, rule))
     report("YARA rules against inert files", all_yara, yara_hits)
 
     rules = load_sigma(root)
@@ -371,11 +502,17 @@ def load_inert_dll(results, work, windir, made):
     return dll
 
 def yara_on(root, path):
+    exe = find_yara()
+    if not exe:
+        return ["skipped, no YARA program"]
     hits = []
     for repo, rel in YARA_FILES.items():
-        if (root / repo / rel).exists():
-            rules = yara.compile(filepath=str(root / repo / rel))
-            hits += [f"{repo}: {m.rule}" for m in rules.match(data=path.read_bytes())]
+        rules = root / repo / rel
+        if rules.exists():
+            try:
+                hits += [f"{repo}: {name}" for name in yara_match(exe, rules, path)]
+            except OSError as exc:
+                hits.append(f"{repo}: could not run ({exc})")
     return hits
 
 def live(root, assume_yes, system_changes, hold=0, web_port=None):
@@ -543,23 +680,44 @@ def live(root, assume_yes, system_changes, hold=0, web_port=None):
     print("\nFIRED here means the telemetry exists and matches. Only your SIEM/EDR console "
           "shows whether an alert was raised.")
 
+def download(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "nemesiis-detection-test"})
+    with urllib.request.urlopen(req, timeout=60) as res:
+        return res.read()
+
 def fetch_rules(root):
-    """Get the latest rules; fall back to the local copy if that fails."""
-    root.mkdir(parents=True, exist_ok=True)
-    for name, url in REPOS.items():
-        dest = root / name
-        cmd = (["git", "-C", str(dest), "pull", "-q", "--ff-only"] if dest.exists()
-               else ["git", "clone", "-q", "--depth", "1", url, str(dest)])
+    """Get the latest rules over HTTPS; fall back to the local copy if that fails."""
+    versions = {}
+    for name, repo in REPOS.items():
         try:
-            ok = subprocess.run(cmd).returncode == 0
-        except FileNotFoundError:
-            ok = False
-            print("!! git is not installed")
-        if not ok:
-            print(f"!! could not update {name}; "
-                  + ("using the local copy" if dest.exists() else "its rules are skipped"))
-    if not any((root / repo / rel).exists() for repo, rel in YARA_FILES.items()):
-        sys.exit("No rules available. Install git, check internet access and run again.")
+            if name in SIGMA_DIRS:     # whole repository as a zip
+                archive = zipfile.ZipFile(io.BytesIO(
+                    download(f"https://github.com/{repo}/archive/HEAD.zip")))
+                wanted = (SIGMA_DIRS[name] + "/", YARA_FILES[name])
+                files = {}
+                for member in archive.namelist():
+                    rel = member.partition("/")[2]
+                    if (rel.startswith(wanted) and rel.endswith((".yml", ".yar"))
+                            and ".." not in rel and "\\" not in rel and ":" not in rel):
+                        files[rel] = archive.read(member)
+                version = archive.comment.decode("ascii", "replace")[:7]
+                shutil.rmtree(root / name / SIGMA_DIRS[name], ignore_errors=True)
+            else:                      # a single rule file
+                data = download(f"https://raw.githubusercontent.com/{repo}/HEAD/{YARA_FILES[name]}")
+                files = {YARA_FILES[name]: data}
+                version = "file " + hashlib.sha256(data).hexdigest()[:7]
+            for rel, data in files.items():
+                (root / name / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / name / rel).write_bytes(data)
+            versions[name] = version
+        except (OSError, zipfile.BadZipFile) as exc:
+            have = (root / name / YARA_FILES[name]).exists()
+            print(f"!! could not download {name}: {exc}; "
+                  + ("using the local copy" if have else "its rules are skipped"))
+            versions[name] = "local copy" if have else "missing"
+    if not any((root / name / rel).exists() for name, rel in YARA_FILES.items()):
+        sys.exit("No rules available. Check internet or proxy access and run again.")
+    return versions
 
 def iis_port():
     """Return IIS_PORT only if an IIS server answers on this machine."""
@@ -579,16 +737,10 @@ def iis_port():
 
 def main():
     root = HERE / "nemesiis_rules"
-    fetch_rules(root)
+    versions = fetch_rules(root)
     print("Rule versions (review changes before trusting them):")
-    for name in REPOS:
-        try:
-            res = subprocess.run(["git", "-C", str(root / name), "log", "-1", "--format=%h %cs"],
-                                 capture_output=True, text=True)
-            version = res.stdout.strip()
-        except FileNotFoundError:
-            version = ""
-        print(f"  {name}: {version or 'unknown'}")
+    for name, version in versions.items():
+        print(f"  {name}: {version}")
 
     outdir = HERE / "nemesiis_test_files"
     outdir.mkdir(exist_ok=True)
