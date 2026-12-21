@@ -96,6 +96,7 @@ class Env:
         self.sys32 = self.windir / "System32"
         self.shell = self.sys32 / "cmd.exe"
         self.recon = self.sys32 / "whoami.exe"
+        self.hostname = self.sys32 / "hostname.exe"
         self.ps = self.sys32 / "WindowsPowerShell" / "v1.0" / "powershell.exe"
         net = self.windir / "Microsoft.NET" / "Framework64" / "v4.0.30319"
         self.vbc, self.msbuild = net / "vbc.exe", net / "MSBuild.exe"
@@ -103,7 +104,9 @@ class Env:
         self.token = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
         self.out = self.wintemp / f"o_{self.token}.txt"
         self.tool = self.wintemp / "gp.exe"
-        self.staging = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / (
+        self.programdata = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+        self.tool_ok = set()
+        self.staging = self.programdata / (
             "DeviceHealth_" + "".join(random.choices("0123456789abcdef", k=10)))
         self.is_admin = False
         self.replay_dir = Path.cwd() / "nemesiis_replay"
@@ -164,13 +167,6 @@ def prep_aspnet_client(env):
     return True, ""
 
 
-def prep_tool_copy(env):
-    if not env.fresh(env.tool):
-        return False, f"{env.tool} already exists"
-    shutil.copy2(env.recon, env.tool)     # a copy of whoami.exe under a name the rule watches
-    return True, ""
-
-
 def prep_staging(env):
     env.staging.mkdir()
     env.made_dirs.append(env.staging)
@@ -186,12 +182,76 @@ def prep_readback(env):
     return (env.fresh(env.out), f"{env.out} already exists")
 
 
-def temp_drop(name):
+# Names the rules watch. The files are copies of whoami.exe under those names (nothing else).
+TEMP_TOOLS = ["cs_sync.exe", "zcs.exe", "gp.exe", "svchost.exe", "nm-helper.exe"]
+NAME_ONLY_TOOLS = ["GodPotato-NET4.exe", "PrintSpoofer.exe", "PrintSpoofer64.exe"]
+
+
+def prep_tools(env):
+    for n in TEMP_TOOLS:
+        path = env.wintemp / n
+        if env.fresh(path):
+            shutil.copy2(env.recon, path)
+            env.tool_ok.add(path)
+    netsvc = env.programdata / "netsvc"
+    if netsvc.exists():
+        print(f"    !! {netsvc} already exists -- NOT touched. Investigate it (possible real compromise).")
+    else:
+        netsvc.mkdir()
+        env.made_dirs.append(netsvc)
+        shutil.copy2(env.recon, netsvc / "netsvc.exe")
+        env.tool_ok.add(netsvc / "netsvc.exe")
+    kids = env.work / "children"
+    kids.mkdir(exist_ok=True)
+    for n in NAME_ONLY_TOOLS + ["svchost.exe"]:
+        shutil.copy2(env.recon, kids / n)
+    return True, ""
+
+
+def q(path, extra=""):
+    """cmd tail that runs one quoted path: /d /c ""path" extra" (cmd strips the outer quotes)."""
+    return f'/d /c ""{path}"{(" " + extra) if extra else ""}"'
+
+
+def run_tool(path_of):
+    return lambda env: q(path_of(env)) if path_of(env) in env.tool_ok else None
+
+
+def temp_drop(name, text="INERT"):
     def variant(env):
         target = env.wintemp / name
-        return f'/d /c "echo INERT> {target}"' if env.fresh(target) else None
+        return f'/d /c "echo {text}> {target}"' if env.fresh(target) else None
     return variant
 
+
+# Every Image the rule "IIS Worker Process Starts a Shell or Discovery Tool" lists. "real" runs the
+# genuine read-only Windows tool; "decoy" runs a copy of hostname.exe under that name, so a tool that
+# could pop a dialog or do real work (mshta, wscript, certutil ...) never does, as in the LOLBAS tester.
+W3WP_CHILDREN = [
+    ("cmd.exe", "real", "/d /c hostname"),
+    ("powershell.exe", "decoy", "-NoProfile -Command hostname"),
+    ("pwsh.exe", "decoy", "-NoProfile -Command hostname"),
+    ("wscript.exe", "decoy", "//B //Nologo"),
+    ("cscript.exe", "decoy", "//Nologo"),
+    ("mshta.exe", "decoy", ""),
+    ("certutil.exe", "decoy", "-?"),
+    ("whoami.exe", "real", ""),
+    ("hostname.exe", "real", ""),
+    ("ipconfig.exe", "real", ""),
+    ("tasklist.exe", "real", ""),
+    ("netstat.exe", "real", "-ano"),
+    ("net.exe", "real", "help"),
+    ("net1.exe", "real", "help"),
+    ("route.exe", "real", "print"),
+    ("nltest.exe", "real", "/?"),
+    ("systeminfo.exe", "real", ""),
+    ("quser.exe", "real", ""),
+    ("query.exe", "real", "user"),
+]
+MACHINEKEY_TERMS = ["machineKey", "validationKey", "decryptionKey", "AutoGenKey", "connectionString",
+                    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AZURE_CLIENT_SECRET"]
+STAGING_TEMP_NAMES = ["cs.out", "cs.err", "deliver.out", "srv.bin", "px.txt", "recon2.bat",
+                      "zcj_sam.hiv", "zcj_sys.hiv", "zc_inert.txt", "KB123456.tmp", "nemesis_url-main_1.txt"]
 
 TEST_CASES = {
     "W3wp-Compile-Then-Exec": {
@@ -204,41 +264,41 @@ TEST_CASES = {
             lambda env: f'/d /c "{env.vbc} /? "Temporary ASP.NET Files" & whoami"',   # /? only prints help
         ],
     },
-    "W3wp-Shell-Recon": {
-        "spawn_style": "decoy", "decoy_name": "w3wp.exe",
+    "W3wp-Child-Processes": {
+        "spawn_style": "w3wp_children",
         "sigma": ["wt_shell", "sa_shell"],
-        "scenario": "IIS worker spawns a shell or discovery tools",
-        "condition": "ParentImage|endswith '\\w3wp.exe' + Image in (cmd, whoami, hostname, ipconfig, tasklist, netstat ...)",
-        "args_variants": [
-            lambda env: "/d /c whoami",
-            lambda env: '/d /c "hostname & ipconfig & tasklist & netstat -ano"',
-        ],
+        "scenario": "w3wp.exe (a cmd.exe copy) is the PARENT of each of the 19 listed child images: cmd, powershell, pwsh, "
+                    "wscript, cscript, mshta, certutil, whoami, hostname, ipconfig, tasklist, netstat, net, net1, route, "
+                    "nltest, systeminfo, quser, query",
+        "condition": "ParentImage|endswith '\\w3wp.exe' + Image|endswith one of the 19 listed names (decoys for the risky ones)",
     },
     "W3wp-Execution-Canary": {
         "spawn_style": "decoy", "decoy_name": "w3wp.exe",
         "sigma": ["sa_canary"],
         "scenario": "post-exploitation canary commands run from the IIS worker",
-        "condition": "CommandLine contains 'NEMESIIS-RCE:' OR an arithmetic canary such as 'set /a 12345678-1'",
+        "condition": "CommandLine contains 'echo NEMESIIS-RCE:' or 'echo artex-7421', or an arithmetic canary such as 'set /a 12345678-1'",
         "args_variants": [
             lambda env: '/d /c "cmd /d /c echo NEMESIIS-RCE:SAFETEST"',
+            lambda env: '/d /c "cmd /d /c echo artex-7421"',
             lambda env: '/d /c "cmd /d /c set /a 12345678-1"',
         ],
     },
     "W3wp-MachineKey-Search": {
         "spawn_style": "decoy", "decoy_name": "w3wp.exe",
         "sigma": ["sa_mkey"],
-        "scenario": "IIS worker searches files for a machineKey (findstr on an inert text file)",
-        "condition": "ParentImage|endswith '\\w3wp.exe' + CommandLine contains 'machineKey'",
+        "scenario": "IIS worker searches an inert text file for each secret term the rule lists",
+        "condition": "ParentImage|endswith '\\w3wp.exe' + CommandLine contains " + ", ".join(MACHINEKEY_TERMS),
         "prepare": prep_inert_txt,
         "args_variants": [
-            lambda env: f'/d /c findstr machineKey "{env.work / "inert.txt"}"',
+            (lambda t: (lambda env: f'/d /c findstr {t} "{env.work / "inert.txt"}"'))(term)
+            for term in MACHINEKEY_TERMS
         ],
     },
     "W3wp-Output-ReadBack": {
         "spawn_style": "decoy", "decoy_name": "w3wp.exe", "casing": False,
         "sigma": ["sa_readback", "sa_staging"],
         "scenario": "run-and-read-back loader writes command output to Windows Temp (o_<token>.txt)",
-        "condition": "w3wp or cmd writes o_*.txt under \\Windows\\Temp\\ ('echo SAFETEST>' redirect)",
+        "condition": "CommandLine matches '> C:\\Windows\\TEMP\\o_<6 chars>.txt' ('echo SAFETEST>' redirect)",
         "prepare": prep_readback,
         "args_variants": [
             lambda env: f'/d /c "echo SAFETEST> {env.out}"',
@@ -247,17 +307,18 @@ TEST_CASES = {
     "W3wp-Script-Drop": {
         "spawn_style": "decoy", "decoy_name": "w3wp.exe", "casing": False,
         "sigma": ["sa_script"],
-        "scenario": "IIS worker writes a script file (.aspx); written to the work folder, not served",
-        "condition": "file_event: Image|endswith '\\w3wp.exe' + TargetFilename ends with .aspx",
+        "scenario": "IIS worker writes .aspx, .ashx and .asmx files; written to the work folder, not served",
+        "condition": "file_event: Image|endswith '\\w3wp.exe' + TargetFilename ends with .aspx / .ashx / .asmx (not under Temporary ASP.NET Files)",
         "args_variants": [
-            lambda env: f'/d /c "echo INERT> {env.work / "inert.aspx"}"',
+            (lambda ext: (lambda env: f'/d /c "echo INERT> {env.work / ("inert" + ext)}"'))(e)
+            for e in (".aspx", ".ashx", ".asmx")
         ],
     },
     "Keyed-WebShell-Name": {
         "spawn_style": "decoy", "decoy_name": "w3wp.exe", "casing": False,
         "sigma": ["sa_script"],
         "scenario": "inert file named like a keyed web shell (aspnet_client\\_vti_*.aspx)",
-        "condition": "file_event: TargetFilename matches aspnet_client\\_vti_<hex>.aspx",
+        "condition": "file_event: TargetFilename matches \\_vti_<6 hex>.aspx",
         "prepare": prep_aspnet_client,
         "args_variants": [
             lambda env: f'/d /c "echo INERT> {env.work / "aspnet_client" / "_vti_0a1b2c.aspx"}"',
@@ -267,38 +328,43 @@ TEST_CASES = {
         "spawn_style": "decoy", "decoy_name": "srv.exe", "casing": False,
         "sigma": ["sa_script"],
         "scenario": "inert sh.aspx written by a cmd.exe copy named srv.exe",
-        "condition": "file_event: reported web shell file name (sh.aspx) written by a non-IIS image",
+        "condition": "file_event: TargetFilename|endswith '\\sh.aspx' + Image|endswith '\\srv.exe'",
         "args_variants": [
             lambda env: f'/d /c "echo INERT> {env.work / "sh.aspx"}"',
         ],
     },
-    "Reported-Tool-Path": {
+    "Reported-Tool-Paths": {
         "spawn_style": "decoy", "decoy_name": "w3wp.exe", "casing": False,
-        "sigma": ["sa_tools", "wt_shell"],
-        "scenario": "whoami.exe copied to \\Windows\\Temp\\gp.exe and run (reported post-exploitation tool name)",
-        "condition": "Image|endswith '\\Windows\\Temp\\gp.exe' (or the other reported Temp/ProgramData tool paths)",
-        "prepare": prep_tool_copy,
-        "args_variants": [
-            lambda env: f"/d /c {env.tool}",
-        ],
+        "sigma": ["sa_tools", "wt_shell", "sa_shell"],
+        "scenario": "whoami.exe copies named like the reported tools run from w3wp: Windows\\Temp\\{cs_sync,zcs,gp,svchost,nm-helper}.exe, "
+                    "ProgramData\\netsvc\\netsvc.exe, GodPotato-NET4 / PrintSpoofer(64).exe names, and 'svchost.exe --bypass'",
+        "condition": "Image under C:\\Windows\\Temp\\ with a reported name, or ...\\ProgramData\\netsvc\\netsvc.exe, or a reported tool name, or CommandLine contains 'svchost.exe --bypass'",
+        "prepare": prep_tools,
+        "args_variants": (
+            [run_tool((lambda n: (lambda env: env.wintemp / n))(n)) for n in TEMP_TOOLS]
+            + [run_tool(lambda env: env.programdata / "netsvc" / "netsvc.exe")]
+            + [(lambda n: (lambda env: q(env.work / "children" / n)))(n) for n in NAME_ONLY_TOOLS]
+            + [lambda env: ("/d /c svchost.exe --bypass", str(env.work / "children"))]
+        ),
     },
     "Reported-Staging-Files": {
         "spawn_style": "decoy", "decoy_name": "w3wp.exe", "casing": False,
         "sigma": ["sa_staging"],
-        "scenario": "inert files under the reported staging names (Windows\\Temp\\cs.out, px.txt, ProgramData\\DeviceHealth_*\\project.xml)",
-        "condition": "file_event: TargetFilename in the reported staging names",
+        "scenario": "inert files under every reported staging name in Windows\\Temp (cs.out, cs.err, deliver.out, srv.bin, px.txt, "
+                    "recon2.bat, zcj_*.hiv, zc*.txt, KB*.tmp, nemesis_url-main_*.txt) and ProgramData\\DeviceHealth_*\\{task.xml,project.xml,payload.dat}",
+        "condition": "file_event: TargetFilename matches the reported staging names or patterns (cs_sync.exe and zcs.exe come from the tool-path test)",
         "prepare": prep_staging,
-        "args_variants": [
-            temp_drop("cs.out"),
-            temp_drop("px.txt"),
-            lambda env: f'/d /c "echo INERT> {env.staging / "project.xml"}"',
-        ],
+        "args_variants": (
+            [temp_drop(n, "REM INERT" if n.endswith(".bat") else "INERT") for n in STAGING_TEMP_NAMES]
+            + [(lambda n: (lambda env: f'/d /c "echo INERT> {env.staging / n}"'))(n)
+               for n in ("task.xml", "project.xml", "payload.dat")]
+        ),
     },
     "MSBuild-Version": {
         "spawn_style": "real_binary", "real_attr": "msbuild",
         "sigma": ["sa_msbuild"],
         "scenario": "MSBuild.exe naming the staging project path (/version prints the version and builds nothing)",
-        "condition": "Image|endswith '\\MSBuild.exe' + CommandLine contains the reported staging path",
+        "condition": "Image|endswith '\\MSBuild.exe' + CommandLine contains '\\ProgramData\\DeviceHealth_'",
         "requires": need("msbuild", "MSBuild.exe"),
         "args_variants": [
             lambda env: ["/nologo", "/version", str(env.staging / "project.xml")],
@@ -308,11 +374,17 @@ TEST_CASES = {
         "spawn_style": "decoy", "decoy_name": "w3wp.exe", "casing": False,
         "sigma": ["sa_winsxs"],
         "scenario": "IIS worker reads the aspnet_webadmin default.aspx in WinSxS (read only; needs an audit SACL)",
-        "condition": "Security 4663: ProcessName ends with w3wp.exe + ObjectName in WinSxS\\*aspnet_webadmin*\\default.aspx",
+        "condition": "Security 4663: ProcessName ends with w3wp.exe + ObjectName in WinSxS\\*aspnet_webadmin*\\default.aspx + AccessList %%4416",
         "prepare": prep_webadmin,
         "args_variants": [
             lambda env: f'/d /c "type "{env.webadmin_page()}" >nul"',
         ],
+    },
+    "Wwwroot-Audit-Live": {
+        "spawn_style": "audit_live",
+        "sigma": [],
+        "scenario": "elevated only: audit SACL on a private ...\\inetpub\\wwwroot\\ folder, then w3wp writes (0x2), appends (0x4) and reads (0x1) .aspx/.ashx/.asmx",
+        "condition": "Security 4663: ProcessName ends with w3wp.exe, ObjectName contains \\inetpub\\wwwroot\\ and ends .aspx, AccessMask 0x2 / 0x4 / 0x1 (needs Audit File System)",
     },
     "AppWeb-DLL-Load": {
         "spawn_style": "dll_load",
@@ -331,8 +403,8 @@ TEST_CASES = {
     "Scheduled-Task": {
         "spawn_style": "system_task", "name": "SysSh2",
         "sigma": ["sa_task", "sa_msbuild"],
-        "scenario": "task 'SysSh2' created for the current user, never run, then deleted (no Administrator needed)",
-        "condition": "Security 4698 TaskName '\\SysSh2' / schtasks /create /tn SysSh2",
+        "scenario": "task 'SysSh2' created for the current user, never run, then deleted; plus a query that names a DeviceHealth task path",
+        "condition": "Security 4698 TaskName '\\SysSh2'; schtasks.exe with SysSh2 or '\\Microsoft\\Windows\\DeviceHealth\\D<10 hex>' in the command line",
     },
     "Service-Install": {
         "spawn_style": "system_service", "name": "zc00000000000000",
@@ -343,7 +415,8 @@ TEST_CASES = {
     "Replay-Evidence": {
         "spawn_style": "replay",
         "sigma": REPLAY_KEYS,
-        "scenario": "writes an IIS-format log and event records for what cannot be produced live without elevation",
+        "scenario": "writes an IIS-format log (encoded and decoded request shapes, blocked and not blocked) and event records "
+                    "(4663 with wwwroot .aspx masks, Defender, 7045) for what cannot be produced live",
         "condition": "ingest nemesiis_replay\\u_ex_nemesiis_replay.log and replay_events.jsonl into the SIEM, then check the alerts",
     },
 }
@@ -354,26 +427,76 @@ LOG_HEADER = (
     "#Fields: date time s-ip cs-method cs-uri-stem cs-uri-query s-port cs-username "
     "c-ip cs(User-Agent) cs(Referer) sc-status\n"
 )
-# Detection markers only: no working path, token or code. Written to a log file, never requested.
-BAD_STEMS = [
-    f"/:{Q},1){LS}Shared+Sub+New+INERT_TEST_HttpContext.Current.Response/.../INERT",
-    "/.../.../.../.../.../.../.../Windows/WinSxS/INERT_TEST/aspnet_webadmin/INERT.txt",
-    "/INERT/Shared+Sub+New+INERT_TEST+WScript.Shell",
-    "/INERT_TEST_AddHeader_X-Trace-Id_Math.Pow(999,2)",
-    "/cache_y3rso1.aspx",
-    "/aspnet_client/_vti_0a1b2c.aspx",
-    "/(X(INERT_TEST))/../INERT",           # CVE-2026-105519 log shape
-    "/(S(INERT))/INERT/.../INERT",         # traversal markers
-    "/WEB~1.CON",                          # IIS2Bleed short-name request
-]
-REPLAY_EVENTS = [
-    {"channel": "System", "EventID": "7045", "Provider_Name": "Service Control Manager",
-     "ServiceName": "zc00000000000000"},
-    {"channel": "Microsoft-Windows-Windows Defender/Operational", "EventID": "1116",
-     "ThreatName": "Exploit:Script/IISNemes.INERT"},
-    {"channel": "Security", "EventID": "4663", "ProcessName": r"C:\Temp\nemlive\w3wp.exe",
-     "AccessList": "%%4416", "ObjectName": r"C:\Windows\WinSxS\inert\aspnet_webadmin\default.aspx"},
-]
+W3WP_PATH = r"C:\Windows\System32\inetsrv\w3wp.exe"
+# AccessMask -> AccessList as Windows writes it in event 4663
+ACCESS_MASKS = {"0x1": "%%4416", "0x2": "%%4417", "0x4": "%%4418", "0x6": "%%4417 %%4418",
+                "0x10000": "%%1537", "0x120089": "%%1538 %%1541 %%4416 %%4419 %%4423"}
+GOOD_STEMS = ["/", "/index.aspx", "/images/logo.png", "/api/orders", "/help/.well-known/x"]
+
+
+def replay_events():
+    """(attack-shaped events, benign control events); every value is inert text."""
+    def e4663(proc, obj, mask):
+        return {"channel": "Security", "EventID": "4663", "SubjectUserName": "IIS APPPOOL\\DefaultAppPool",
+                "ObjectType": "File", "ProcessName": proc, "ObjectName": obj,
+                "AccessMask": mask, "AccessList": ACCESS_MASKS[mask]}
+    bad = []
+    for ext in (".aspx", ".ashx", ".asmx"):          # w3wp touching a script file in the web root
+        for mask in ("0x2", "0x4", "0x6", "0x1", "0x120089"):
+            bad.append(e4663(W3WP_PATH, r"C:\inetpub\wwwroot\inert" + ext, mask))
+    bad.append(e4663(W3WP_PATH, r"C:\inetpub\wwwroot\app\inert.aspx", "0x10000"))
+    bad.append(e4663(W3WP_PATH, r"C:\Windows\WinSxS\inert\aspnet_webadmin\default.aspx", "0x1"))
+    bad += [{"channel": "System", "EventID": "7045", "Provider_Name": "Service Control Manager", "ServiceName": n}
+            for n in ("zc00000000000000", "zc12345678901234")]
+    bad += [{"channel": "Microsoft-Windows-Windows Defender/Operational", "EventID": eid,
+             "ThreatName": f"Exploit:Script/{n}.INERT"}
+            for eid in ("1116", "1117") for n in ("IISNemes", "IISMemLeak", "IISLeak", "IISAuthBypass")]
+    bad.append({"channel": "Security", "EventID": "4698", "TaskName": "\\SysSh2"})
+    good = [e4663(r"C:\Windows\explorer.exe", r"C:\inetpub\wwwroot\inert.aspx", "0x1"),
+            e4663(W3WP_PATH, r"C:\inetpub\logs\LogFiles\W3SVC1\u_ex_benign.log", "0x4"),
+            e4663(W3WP_PATH, r"C:\inetpub\wwwroot\logo.png", "0x1"),
+            {"channel": "System", "EventID": "7045", "Provider_Name": "Service Control Manager", "ServiceName": "Spooler"},
+            {"channel": "Microsoft-Windows-Windows Defender/Operational", "EventID": "1116",
+             "ThreatName": "Virus:DOS/EICAR_Test_File"},
+            {"channel": "Security", "EventID": "4698", "TaskName": "\\Backup"}]
+    return bad, good
+
+
+# Request shapes for the web rules. Written to a LOG FILE only; nothing here is ever sent to a server.
+QUOTES = [("raw U+201D", "\u201d"), ("raw U+201C", "\u201c"), ("%E2%80%9D", "%E2%80%9D"), ("%E2%80%9C", "%E2%80%9C"),
+          ("%e2%80%9d", "%e2%80%9d"), ("%e2%80%9c", "%e2%80%9c"), ("double-encoded %25E2%2580%259D", "%25E2%2580%259D"),
+          ("full-width %EF%BC%82", "%EF%BC%82"), ("ascii %22", "%22")]
+SEPS = [("raw U+2028", "\u2028"), ("raw U+2029", "\u2029"), ("%E2%80%A8", "%E2%80%A8"), ("%E2%80%A9", "%E2%80%A9"),
+        ("%e2%80%a8", "%e2%80%a8"), ("%e2%80%a9", "%e2%80%a9"), ("double-encoded %25E2%2580%25A8", "%25E2%2580%25A8"),
+        ("double-encoded %25E2%2580%25A9", "%25E2%2580%25A9"), ("raw U+2028", "\u2028")]
+NOT_BLOCKED, BLOCKED = (200, 404, 500), (403, 400)     # status codes: reached the app vs stopped at the edge
+
+
+def web_rows():
+    """(family, variant, status, request path as it would appear in cs-uri-stem)."""
+    rows = []
+    def add(family, variant, stem, statuses):
+        rows.extend((family, variant, st, stem) for st in statuses)
+    for i, (qname, quote) in enumerate(QUOTES):
+        sname, sep = SEPS[i]
+        add("breakout + separator + traversal", f"{qname} with {sname}",
+            f"/:{quote},1){sep}Shared+Sub+New+INERT_TEST_HttpContext.Current.Response/.../INERT",
+            NOT_BLOCKED + BLOCKED)
+    add("injected code", "plus-separated", "/INERT/Shared+Sub+New+INERT_TEST_HttpContext.Current.Response", NOT_BLOCKED)
+    add("injected code", "%20-separated", "/INERT/Shared%20Sub%20New%20INERT_TEST_HttpContext.Current.Response", NOT_BLOCKED)
+    add("wrapper marker", "raw #", "/INERT/Sub+R(__ctrl)+#Const+P=1+#EndIf", NOT_BLOCKED)
+    add("wrapper marker", "encoded %23", "/INERT/Sub+R(__ctrl)+%23Const+P=1+%23EndIf", NOT_BLOCKED)
+    for name, stem in (("../ after (X(", "/(X(INERT_TEST))/../INERT"), ("%2e%2e lower", "/(S(INERT))/%2e%2e/INERT"),
+                       ("%2E%2E upper", "/(S(INERT))/%2E%2E/INERT"), ("backslash", "/(X(INERT))\\..\\INERT")):
+        add("CVE-2026-105519 cookieless traversal", name, stem, NOT_BLOCKED + (403,))
+    add("WinSxS dot segments", "plain", "/" + "/".join(["..."] * 7) + "/Windows/WinSxS/INERT_TEST/aspnet_webadmin/INERT.txt", NOT_BLOCKED)
+    add("WinSxS dot segments", "%2E-encoded", "/" + "/".join(["%2E%2E%2E"] * 7) + "/Windows/WinSxS/INERT_TEST/aspnet_webadmin/INERT.txt", NOT_BLOCKED)
+    for stem in ("/cache_y3rso1.aspx", "/aspnet_client/_vti_0a1b2c.aspx", "/system_web/x/_vti_a1b2c3.aspx",
+                 "/app_start/_vti_0a0b0c.aspx", "/config/_vti_00ff00.aspx"):
+        add("reported loader route / keyed web shell", stem, stem, NOT_BLOCKED + (403,))
+    add("IIS2Bleed short-name", "8.3 probe", "/WEB~1.CON", NOT_BLOCKED)
+    return rows
+
 
 # ---------------------------------------------------------------- inert marker files for file scanners
 MARKER_FILES = {
@@ -451,7 +574,7 @@ def casing_variants(name):
 
 def log_and_run(log, name, cfg, variant, cmd, cwd=None):
     shown = cmd if isinstance(cmd, str) else " ".join(cmd)
-    print(f"    v{variant}: {shown}")
+    print(f"    {'v' + str(variant) if isinstance(variant, int) else variant}: {shown}")
     ts = datetime.now().isoformat()
     status, pid = run_and_classify(cmd, cwd=cwd)
     print(f"         -> {status}  pid={pid}")
@@ -485,12 +608,78 @@ def run_decoy(env, name, cfg, log, hashes):
             continue
         for i, variant in enumerate(cfg["args_variants"], start=1):
             tail = variant(env)
+            cwd = None
+            if isinstance(tail, tuple):
+                tail, cwd = tail
             if tail is None:
                 print(f"    v{i}: skipped (target already exists)")
                 continue
             print(f"    [{case_name}]", end=" ")
-            if log_and_run(log, name, cfg, i, f'"{dest}" {tail}'):
+            if log_and_run(log, name, cfg, i, f'"{dest}" {tail}', cwd=cwd):
                 return
+
+
+def run_children(env, name, cfg, log, hashes):
+    """w3wp.exe (a cmd.exe copy) as the parent of every child image the rule lists."""
+    kids = env.work / "children"
+    kids.mkdir(exist_ok=True)
+    source = env.hostname if env.hostname.exists() else env.recon
+    source_hash = sha256_of(source)
+    for parent_name in casing_variants("w3wp.exe"):
+        parent = make_decoy(env, parent_name, hashes)
+        if parent is None:
+            continue
+        for image, mode, args in W3WP_CHILDREN:
+            real = env.sys32 / image
+            if mode == "real" and real.exists():
+                path, label = real, f"{image} (real)"
+            else:
+                path, label = kids / image, f"{image} (decoy: hostname.exe copy)"
+                if not path.exists():
+                    shutil.copy2(source, path)
+                if sha256_of(path) != source_hash:
+                    print(f"    [{image}] hash mismatch -- skipped")
+                    continue
+            print(f"    [{parent_name} -> {label}]", end=" ")
+            log_and_run(log, name, cfg, image, f'"{parent}" ' + q(path, args))
+
+
+def audit_file_system_on():
+    res = subprocess.run(["auditpol", "/get", "/subcategory:File System"], capture_output=True,
+                         encoding="utf-8", errors="replace")
+    return "Success" in res.stdout
+
+
+def run_audit_live(env, name, cfg, log, hashes):
+    if not env.is_admin:
+        print("    SKIPPED - setting an audit SACL needs Administrator. The replay evidence carries the 4663 events instead.")
+        log_note(log, name, cfg, "SKIPPED - needs Administrator (audit SACL); see replay evidence")
+        return
+    if not audit_file_system_on():
+        print("    note: 'Audit File System' (Success) is OFF on this host, so no 4663 will be written even though")
+        print("          the steps below run. Turn it on yourself if you want live 4663 events (this script never changes policy).")
+    root = env.work / "inetpub" / "wwwroot"
+    root.mkdir(parents=True)
+    # audit rule on OUR private folder only; it disappears with the folder
+    ps = (f"$p='{str(root).replace(chr(39), chr(39) * 2)}'; $acl=Get-Acl -LiteralPath $p -Audit; "
+          "$r=New-Object System.Security.AccessControl.FileSystemAuditRule('Everyone','ReadData,WriteData,AppendData',"
+          "'ContainerInherit,ObjectInherit','None','Success'); $acl.AddAuditRule($r); Set-Acl -LiteralPath $p -AclObject $acl")
+    res = subprocess.run([str(env.ps), "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=60)
+    if res.returncode != 0:
+        print("    SKIPPED - could not set the audit rule (PowerShell restricted or blocked)")
+        log_note(log, name, cfg, "SKIPPED - audit rule could not be set")
+        return
+    parent = make_decoy(env, "w3wp.exe", hashes)
+    if parent is None:
+        return
+    page = root / "inert.aspx"
+    steps = [("write 0x2", f'/d /c "echo INERT> {page}"'), ("append 0x4", f'/d /c "echo INERT>> {page}"'),
+             ("read 0x1", f'/d /c "type "{page}" >nul"'),
+             ("write .ashx", f'/d /c "echo INERT> {root / "inert.ashx"}"'),
+             ("write .asmx", f'/d /c "echo INERT> {root / "inert.asmx"}"')]
+    for label, tail in steps:
+        print(f"    [{label}]", end=" ")
+        log_and_run(log, name, cfg, label, f'"{parent}" {tail}')
 
 
 def run_real(env, name, cfg, log, hashes):
@@ -570,6 +759,9 @@ def run_task(env, name, cfg, log, hashes):
             print("    !! the task was NOT registered (policy or EDR refused it), so no 4698 event was produced")
             log[-1]["sigma"] = []
             log[-1]["status"] += " -- task NOT registered"
+        hexid = "".join(random.choices("0123456789abcdef", k=10))   # query only: nothing is created
+        log_and_run(log, name, cfg, 2, f"schtasks /query /tn \\Microsoft\\Windows\\DeviceHealth\\D{hexid}")
+        log[-1]["sigma"] = ["sa_msbuild"]
     finally:
         subprocess.run(["schtasks", "/delete", "/tn", cfg["name"], "/f"], capture_output=True)
 
@@ -590,10 +782,40 @@ def run_service(env, name, cfg, log, hashes):
         subprocess.run(["sc", "delete", cfg["name"]], capture_output=True)
 
 
-def log_line(stem):
+SIGMA_4663_RULE = """title: IIS Worker Writes Or Appends A Script File In The Web Root (4663)
+id: 5b0d6c1e-3f0a-4c7e-9a52-7d2c8e41b6a3
+status: experimental
+description: >
+    The IIS worker process wrote or appended to an .aspx, .ashx or .asmx file under inetpub\\wwwroot.
+    Normal publishing is done by deployment tools, not by w3wp.exe, so this is a web shell indicator.
+logsource:
+    product: windows
+    service: security
+    definition: 'Requirements: Audit File System (success) and a write/append SACL on the web root'
+detection:
+    selection:
+        EventID: 4663
+        ProcessName|endswith: '\\w3wp.exe'
+        ObjectName|contains: '\\inetpub\\wwwroot\\'
+        ObjectName|endswith:
+            - '.aspx'
+            - '.ashx'
+            - '.asmx'
+        AccessMask:
+            - '0x2'
+            - '0x4'
+            - '0x6'
+    condition: selection
+falsepositives:
+    - Applications that deliberately write generated pages from the worker process
+level: high
+"""
+
+
+def log_line(stem, status=200):
     # 192.0.2.x is a reserved documentation address
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    return f"{now} 192.0.2.10 GET {stem} - 80 - 192.0.2.20 INERT-DETECTION-TEST - 200\n"
+    return f"{now} 192.0.2.10 GET {stem} - 80 - 192.0.2.20 INERT-DETECTION-TEST - {status}\n"
 
 
 def run_replay(env, name, cfg, log, hashes):
@@ -604,24 +826,42 @@ def run_replay(env, name, cfg, log, hashes):
     out = env.replay_dir
     out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    host = os.environ.get("COMPUTERNAME")
+    rows = web_rows()
     (out / "u_ex_nemesiis_replay.log").write_bytes(
-        (LOG_HEADER + "".join(log_line(stem) for stem in BAD_STEMS)).encode("utf-8"))
-    with open(out / "replay_events.jsonl", "w", encoding="utf-8") as fh:
-        for ev in REPLAY_EVENTS:
-            fh.write(json.dumps({**ev, "TimeCreated": stamp, "Computer": os.environ.get("COMPUTERNAME")}) + "\n")
+        (LOG_HEADER + "".join(log_line(stem, st) for _, _, st, stem in rows)).encode("utf-8"))
+    (out / "u_ex_benign_replay.log").write_bytes(
+        (LOG_HEADER + "".join(log_line(stem) for stem in GOOD_STEMS)
+         + log_line("/help/%E2%80%9Cquoted%E2%80%9D-page") + log_line("/docs/a/../b")).encode("utf-8"))
+    manifest = [{"line": n, "family": fam, "variant": var, "status": st, "blocked": st in BLOCKED, "path": stem}
+                for n, (fam, var, st, stem) in enumerate(rows, start=1)]
+    (out / "replay_manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=True), encoding="utf-8")
+    bad, good = replay_events()
+    for fname, events in (("replay_events.jsonl", bad), ("replay_benign_events.jsonl", good)):
+        with open(out / fname, "w", encoding="utf-8") as fh:
+            for ev in events:
+                fh.write(json.dumps({**ev, "TimeCreated": stamp, "Computer": host}) + "\n")
+    (out / "sigma_w3wp_webroot_script_write_4663.yml").write_text(SIGMA_4663_RULE, encoding="utf-8")
     (out / "README.txt").write_text(
         "Inert replay evidence written by nemesiis_purple_team_tester.py (nothing here was sent to a server).\n"
-        "u_ex_nemesiis_replay.log  IIS W3C log lines with detection markers, for the web-server rules.\n"
-        "replay_events.jsonl       one event record per line (System 7045, Defender 1116, Security 4663).\n"
+        "u_ex_nemesiis_replay.log   IIS W3C lines: request shapes in raw and percent-encoded forms, each with\n"
+        "                           not-blocked (200/404/500) and blocked (403/400) status codes.\n"
+        "replay_manifest.json       one row per log line: family, variant, status, blocked yes/no.\n"
+        "replay_events.jsonl        event records: Security 4663 (w3wp.exe, inetpub\\wwwroot, .aspx/.ashx/.asmx,\n"
+        "                           AccessMask 0x2/0x4/0x6/0x1/0x120089/0x10000), System 7045, Defender 1116/1117, 4698.\n"
+        "sigma_w3wp_webroot_script_write_4663.yml  a draft rule for those 4663 events (none of the four public rule\n"
+        "                           sets covers them). Written by this script, not reviewed by anyone else: tune it first.\n"
+        "u_ex_benign_replay.log / replay_benign_events.jsonl  controls that must NOT alert.\n"
         "Ingest them into your SIEM (or drop the log where your IIS log shipper reads) and check the alerts.\n"
         "Kept after the run on purpose; delete the folder when you are done.\n", encoding="utf-8")
-    print(f"    wrote {out}")
-    print("      u_ex_nemesiis_replay.log, replay_events.jsonl, README.txt -- ingest these into the SIEM")
+    print(f"    wrote {out}: {len(rows)} request lines ({sum(1 for r in rows if r[2] in BLOCKED)} blocked, "
+          f"{sum(1 for r in rows if r[2] not in BLOCKED)} not blocked), {len(bad)} events, plus benign controls")
     log_note(log, name, cfg, f"replay files written to {out}", command="write replay evidence", mode="replay")
 
 
 STYLES = {"decoy": run_decoy, "real_binary": run_real, "dll_load": run_dll_load,
-          "web_request": run_web, "system_task": run_task, "system_service": run_service, "replay": run_replay}
+          "web_request": run_web, "system_task": run_task, "system_service": run_service, "replay": run_replay,
+          "w3wp_children": run_children, "audit_live": run_audit_live}
 
 
 def sigma_lines(keys):
