@@ -15,15 +15,19 @@ not even a local one). For those the tester writes replay evidence (an IIS-forma
 event records, folder nemesiis_replay) that you ingest into your SIEM, so every rule still gets
 exercised. If you do run it elevated, the service test runs live too.
 
-Needs only Python 3.8+ on Windows. No pip, no download, no internet. The only network
-traffic is two requests to a local IIS on 127.0.0.1 (set IIS_PORT = None to turn it off).
+Needs only Python 3.8+ on Windows. No pip, no download, no internet. All network traffic stays on
+127.0.0.1: two requests to a local IIS (IIS_PORT = None turns that off) and the exploit-shaped request
+shapes, which go to a test listener this script starts itself (not IIS, executes nothing).
 
   python nemesiis_purple_team_tester.py          (asks you to type RUN first)
   python nemesiis_purple_team_tester.py --yes    (no question)
+  python nemesiis_purple_team_tester.py --audit  (static safety check of this file; runs anywhere, touches nothing)
+  python nemesiis_purple_team_tester.py --coverage (which test exercises which rule; runs anywhere, touches nothing)
 
 It WILL look like an intrusion to your EDR. Use a test VM, get written approval and tell the
 SOC the time window. Search your SIEM for the work folder name or the canary tag it prints.
 """
+import base64
 import ctypes
 import hashlib
 import http.client
@@ -31,12 +35,16 @@ import json
 import os
 import platform
 import random
+import re
 import shutil
 import string
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -48,6 +56,8 @@ HOLD_SECONDS = 120            # keep them before cleanup (Ctrl+C skips the wait)
 IIS_PORT = 80                 # local IIS for the marker requests; None = never send
 TASK_TEST = True              # create and delete a never-run scheduled task (standard user is enough)
 WRITE_REPLAY = True           # replay evidence for what cannot be produced live without elevation
+STUB_REQUESTS = True          # send the request shapes to a loopback-only test listener (never to IIS)
+REAL_LOLBINS = True           # real certutil/bitsadmin/mshta/... with safe, loopback-only arguments
 CASE_PAUSE = 0.75             # seconds between launches, so events do not run together
 
 Q, LS = "\u201d", "\u2028"    # curly quote and line separator that the rules look for
@@ -111,6 +121,8 @@ class Env:
         self.is_admin = False
         self.replay_dir = Path.cwd() / "nemesiis_replay"
         self.made_files, self.made_dirs = [], []
+        self.stub = None
+        self.cleanup_cmds = []
 
     def track_file(self, path):
         self.made_files.append(path)
@@ -253,6 +265,48 @@ MACHINEKEY_TERMS = ["machineKey", "validationKey", "decryptionKey", "AutoGenKey"
 STAGING_TEMP_NAMES = ["cs.out", "cs.err", "deliver.out", "srv.bin", "px.txt", "recon2.bat",
                       "zcj_sam.hiv", "zcj_sys.hiv", "zc_inert.txt", "KB123456.tmp", "nemesis_url-main_1.txt"]
 
+def prep_lolbin_files(env):
+    (env.work / "inert.txt").write_text("INERT TEST FILE\n")
+    (env.work / "inert.vbs").write_text("' INERT: a comment, nothing else\n")
+    (env.work / "inert.js").write_text("// INERT: a comment, nothing else\n")
+    return True, ""
+
+
+def prep_webroot(env):
+    (env.work / "inetpub" / "wwwroot").mkdir(parents=True, exist_ok=True)
+    return True, ""
+
+
+def lol(exe, args_fn):
+    """Real binary from System32 with attack-shaped but harmless arguments. None = skip (missing or no listener)."""
+    def variant(env):
+        path = env.sys32.joinpath(*re.split(r"[\\/]", exe))
+        if not (REAL_LOLBINS and path.exists()):
+            return None
+        args = args_fn(env)
+        return None if args is None else q(path, args)
+    return variant
+
+
+def via_stub(fn):
+    return lambda env: fn(env) if env.stub is not None else None
+
+
+def bits_args(env):
+    job = f"nemlive{RUN_STAMP}"
+    env.cleanup_cmds.append(["bitsadmin", "/cancel", job])
+    return (f'/transfer {job} /download /priority normal http://127.0.0.1:{env.stub.port}/inert.txt '
+            f'"{env.work / "bits.bin"}"')
+
+
+def certutil_url_args(env):
+    url = f"http://127.0.0.1:{env.stub.port}/inert.txt"
+    env.cleanup_cmds.append(["certutil", "-urlcache", url, "delete"])
+    return f'-urlcache -split -f {url} "{env.work / "dl.txt"}"'
+
+
+ENCODED_HOSTNAME = base64.b64encode("hostname".encode("utf-16-le")).decode("ascii")
+
 TEST_CASES = {
     "W3wp-Compile-Then-Exec": {
         "spawn_style": "decoy", "decoy_name": "w3wp.exe",
@@ -385,6 +439,49 @@ TEST_CASES = {
         "sigma": [],
         "scenario": "elevated only: audit SACL on a private ...\\inetpub\\wwwroot\\ folder, then w3wp writes (0x2), appends (0x4) and reads (0x1) .aspx/.ashx/.asmx",
         "condition": "Security 4663: ProcessName ends with w3wp.exe, ObjectName contains \\inetpub\\wwwroot\\ and ends .aspx, AccessMask 0x2 / 0x4 / 0x1 (needs Audit File System)",
+    },
+    "W3wp-LOLBins-Real": {
+        "spawn_style": "decoy", "decoy_name": "w3wp.exe", "casing": False,
+        "sigma": ["wt_shell", "sa_shell"],
+        "scenario": "REAL certutil (-encode, -decode, -urlcache download), bitsadmin /transfer, mshta vbscript:, powershell "
+                    "-EncodedCommand, cscript/wscript, wmic, run under a w3wp parent. Every argument targets an inert local "
+                    "file or the loopback test listener (which serves the text INERT)",
+        "condition": "ParentImage|endswith '\\w3wp.exe' + a LOLBin Image with its telltale command line (-urlcache, -encode, /transfer, vbscript:, -enc ...)",
+        "prepare": prep_lolbin_files,
+        "args_variants": [
+            lol("certutil.exe", lambda env: f'-encode "{env.work / "inert.txt"}" "{env.work / "inert.b64"}"'),
+            lol("certutil.exe", lambda env: f'-decode "{env.work / "inert.b64"}" "{env.work / "inert.dec"}"'),
+            lol("certutil.exe", via_stub(certutil_url_args)),
+            lol("bitsadmin.exe", via_stub(bits_args)),
+            lol("mshta.exe", lambda env: "vbscript:Close()"),
+            lol(r"WindowsPowerShell\v1.0\powershell.exe", lambda env: f"-NoProfile -NonInteractive -EncodedCommand {ENCODED_HOSTNAME}"),
+            lol("cscript.exe", lambda env: f'//nologo "{env.work / "inert.vbs"}"'),
+            lol("cscript.exe", lambda env: f'//nologo "{env.work / "inert.js"}"'),
+            lol("wscript.exe", lambda env: f'//B //Nologo "{env.work / "inert.vbs"}"'),
+            lol(r"wbem\wmic.exe", lambda env: "os get caption"),
+        ],
+    },
+    "W3wp-WebRoot-Folder": {
+        "spawn_style": "decoy", "decoy_name": "w3wp.exe", "casing": False,
+        "decoy_dir": lambda env: env.work / "Windows" / "System32" / "inetsrv",
+        "sigma": ["sa_script"],
+        "scenario": "a w3wp.exe whose path ends in \\inetsrv\\w3wp.exe writes and appends script files in a private "
+                    "...\\inetpub\\wwwroot\\ folder (inside the work folder, so nothing is ever served)",
+        "condition": "file_event: Image|endswith '\\inetsrv\\w3wp.exe' + TargetFilename under \\inetpub\\wwwroot\\ ending .aspx/.ashx/.asmx",
+        "prepare": prep_webroot,
+        "args_variants": (
+            [(lambda n: (lambda env: f'/d /c "echo INERT> {env.work / "inetpub" / "wwwroot" / n}"'))(n)
+             for n in ("inert.aspx", "inert.ashx", "inert.asmx", "shell.aspx", "cmd.aspx", "error.aspx", "healthcheck.aspx", "web.config")]
+            + [lambda env: f'/d /c "echo INERT>> {env.work / "inetpub" / "wwwroot" / "inert.aspx"}"']
+        ),
+    },
+    "Exploit-Request-Shapes": {
+        "spawn_style": "stub_requests",
+        "sigma": ["wt_web", "sa_105519", "sa_breakout", "sa_injected", "sa_dots", "sa_routes"],
+        "scenario": "every request shape (raw and encoded quotes, line separators, /.../ runs, cookieless traversal, loader routes) is "
+                    "sent over a real socket to the loopback-only test listener, which logs IIS-format lines and answers with "
+                    "200/404/500 (not blocked) or 403/400 (blocked). It is not IIS and executes nothing",
+        "condition": "web log: cs-uri-stem carries %E2%80%9C/%9D, %E2%80%A8, /.../ runs, (X( tokens with ../ and so on; ingest u_ex_stub_live.log",
     },
     "AppWeb-DLL-Load": {
         "spawn_style": "dll_load",
@@ -590,8 +687,10 @@ def log_note(log, name, cfg, status, command="", mode="live"):
                 "status": status, "pid": None, "sigma": cfg.get("sigma", [])})
 
 
-def make_decoy(env, name, hashes):
-    dest = env.work / name
+def make_decoy(env, name, hashes, folder=None):
+    folder = folder or env.work
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / name
     shutil.copy2(env.shell, dest)
     if sha256_of(dest) != hashes["shell"]:
         print(f"    [{name}] hash mismatch -- ABORTED")
@@ -602,8 +701,9 @@ def make_decoy(env, name, hashes):
 # ---------------------------------------------------------------- spawn styles
 def run_decoy(env, name, cfg, log, hashes):
     names = casing_variants(cfg["decoy_name"]) if cfg.get("casing", True) else [cfg["decoy_name"]]
+    folder = cfg["decoy_dir"](env) if cfg.get("decoy_dir") else None
     for case_name in names:
-        dest = make_decoy(env, case_name, hashes)
+        dest = make_decoy(env, case_name, hashes, folder)
         if dest is None:
             continue
         for i, variant in enumerate(cfg["args_variants"], start=1):
@@ -625,8 +725,9 @@ def run_children(env, name, cfg, log, hashes):
     kids.mkdir(exist_ok=True)
     source = env.hostname if env.hostname.exists() else env.recon
     source_hash = sha256_of(source)
-    for parent_name in casing_variants("w3wp.exe"):
-        parent = make_decoy(env, parent_name, hashes)
+    inetsrv = env.work / "Windows" / "System32" / "inetsrv"          # path ends in \inetsrv\w3wp.exe
+    for parent_name, parent_dir in [(n, None) for n in casing_variants("w3wp.exe")] + [("w3wp.exe", inetsrv)]:
+        parent = make_decoy(env, parent_name, hashes, parent_dir)
         if parent is None:
             continue
         for image, mode, args in W3WP_CHILDREN:
@@ -640,7 +741,7 @@ def run_children(env, name, cfg, log, hashes):
                 if sha256_of(path) != source_hash:
                     print(f"    [{image}] hash mismatch -- skipped")
                     continue
-            print(f"    [{parent_name} -> {label}]", end=" ")
+            print(f"    [{'inetsrv\\' if parent_dir else ''}{parent_name} -> {label}]", end=" ")
             log_and_run(log, name, cfg, image, f'"{parent}" ' + q(path, args))
 
 
@@ -680,6 +781,90 @@ def run_audit_live(env, name, cfg, log, hashes):
     for label, tail in steps:
         print(f"    [{label}]", end=" ")
         log_and_run(log, name, cfg, label, f'"{parent}" {tail}')
+
+
+class StubSink:
+    """Loopback-only listener. It logs each request in IIS W3C format and answers with the status the
+    sender asks for. It never reads files, never runs anything and is not IIS or ASP.NET, so the
+    exploit-shaped request paths have nothing to exploit. Bound to 127.0.0.1 only."""
+
+    def __init__(self, log_path):
+        self.lock = threading.Lock()
+        self.fh = open(log_path, "wb")
+        self.fh.write(LOG_HEADER.encode("utf-8"))
+        sink = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"
+
+            def do_GET(self):
+                want = self.headers.get("X-Nem-Status", "200")
+                code = int(want) if want in ("200", "400", "403", "404", "500") else 200
+                sink.record(self, code)
+                body = b"INERT\n" if code == 200 else b""
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def record(self, h, code):
+        stem, _, query = h.path.partition("?")
+        if h.headers.get("X-Nem-Log") == "decoded":          # IIS logs the decoded form of non-ASCII paths
+            stem = unquote(stem, errors="replace")
+        ua = (h.headers.get("User-Agent") or "-").replace(" ", "+")
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        line = f"{now} 127.0.0.1 GET {stem} {query or '-'} {self.port} - 127.0.0.1 {ua} - {code}\n"
+        with self.lock:
+            self.fh.write(line.encode("utf-8"))
+            self.fh.flush()
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.fh.close()
+
+
+def to_wire(stem):
+    """Percent-encode only the non-ASCII characters, as a client has to on the wire."""
+    return re.sub(r"[^\x00-\x7f]", lambda m: "".join("%%%02X" % b for b in m.group().encode("utf-8")), stem)
+
+
+def run_stub_requests(env, name, cfg, log, hashes):
+    if env.stub is None:
+        print("    SKIPPED - the loopback test listener is not running (STUB_REQUESTS off or bind failed)")
+        log_note(log, name, cfg, "SKIPPED - no test listener")
+        return
+    counts = {}
+    for family, variant, status, stem in web_rows():
+        wire = to_wire(stem)
+        ts = datetime.now().isoformat()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", env.stub.port, timeout=5)
+            conn.request("GET", wire, headers={"User-Agent": "INERT-DETECTION-TEST", "X-Nem-Status": str(status),
+                                               "X-Nem-Log": "decoded" if wire != stem else "raw"})
+            got = conn.getresponse()
+            got.read()
+            conn.close()
+            result = f"answered HTTP {got.status}"
+        except (OSError, http.client.HTTPException) as exc:
+            result = f"FAILED: {exc}"
+        counts[family] = counts.get(family, 0) + 1
+        log.append({"name": name, "spawn_style": cfg["spawn_style"], "variant": f"{family} | {variant} | {status}",
+                    "timestamp": ts, "command": f"GET {wire}", "status": result, "pid": None, "mode": "live",
+                    "sigma": cfg["sigma"] if result.startswith("answered") else []})
+    for family, n in counts.items():
+        print(f"    {n:3d} requests: {family}")
+    print(f"    log written by the listener: {env.replay_dir / 'u_ex_stub_live.log'}")
 
 
 def run_real(env, name, cfg, log, hashes):
@@ -861,7 +1046,8 @@ def run_replay(env, name, cfg, log, hashes):
 
 STYLES = {"decoy": run_decoy, "real_binary": run_real, "dll_load": run_dll_load,
           "web_request": run_web, "system_task": run_task, "system_service": run_service, "replay": run_replay,
-          "w3wp_children": run_children, "audit_live": run_audit_live}
+          "w3wp_children": run_children, "audit_live": run_audit_live,
+          "stub_requests": run_stub_requests}
 
 
 def sigma_lines(keys):
@@ -869,7 +1055,108 @@ def sigma_lines(keys):
 
 
 # ---------------------------------------------------------------- main
+# The seven attack stages of the public NemesIIS write-ups, with the Sigma rules (by ATT&CK tag) that belong to each.
+STAGES = [
+    ("1 Exploit attempts (T1190)", ["wt_web", "sa_105519", "sa_breakout", "sa_injected", "sa_dots", "sa_winsxs", "sa_defender"]),
+    ("2 Code execution by the IIS worker", ["wt_vbc", "sa_vbc", "wt_corr", "sa_corr", "wt_shell", "sa_shell", "sa_canary", "sa_readback"]),
+    ("3 Loader inside w3wp.exe", ["sa_appweb"]),
+    ("4 Web shells and persistence", ["sa_script", "sa_routes", "sa_task", "sa_msbuild"]),
+    ("5 Machine keys and credentials", ["sa_mkey"]),
+    ("6 Tunnels, lateral movement, escalation, impact", ["sa_tools", "sa_service"]),
+    ("7 Staging and exfiltration", ["sa_staging"]),
+]
+CAVEATS = {
+    "sa_service": "live only when elevated; a standard user gets replay evidence (Windows requires elevation to create a service)",
+    "sa_defender": "replay only: a real Defender verdict needs real malware",
+    "sa_winsxs": "live action runs, but the 4663 event exists only if your admin has set a file audit rule; replay covers it",
+    "sa_task": "the 4698 event exists only if 'Audit Other Object Access Events' is on",
+}
+NOT_TESTED_HERE = [
+    "Suricata rules (the sensor does not see loopback traffic; replay the repository's own pcaps)",
+    "WAF / ModSecurity rules (need a WAF in the request path)",
+    "KQL / XQL hunts (they read the same endpoint telemetry the live tests produce, so run them over this run's time window)",
+    "IOC sweeps and file-hash YARA rules (real hashes, addresses and domains of real malware; no safe emulation exists)",
+]
+
+
+def coverage_report():
+    print("NemesIIS Sigma coverage map (from this script's own test table)\n")
+    untested = []
+    for stage, keys in STAGES:
+        print(stage)
+        for k in keys:
+            cases = [n for n, c in TEST_CASES.items() if k in c["sigma"]]
+            live = [n for n in cases if TEST_CASES[n]["spawn_style"] != "replay"]
+            kind = "LIVE  " if live and k not in ("sa_service", "sa_defender") else "REPLAY"
+            if k == "sa_service":
+                kind = "LIVE* "
+            if not cases:
+                untested.append(k)
+            print(f"  [{kind}] {SIGMA[k][0]}\n           tests: {', '.join(cases) or 'NONE'}"
+                  + (f"\n           note : {CAVEATS[k]}" if k in CAVEATS else ""))
+        print()
+    listed = {k for _, ks in STAGES for k in ks}
+    untested += [k for k in SIGMA if k not in listed]
+    print(f"Rules in the table : {len(SIGMA)}    rules without any test: {len(untested)}"
+          + (f" -> {untested}" if untested else ""))
+    print("Needs Administrator: nothing. Elevated-only extras (live service, audit SACL test) skip themselves.")
+    print("LIVE* = live only when elevated, replay otherwise.\n")
+    print("Not exercised by this script:")
+    for line in NOT_TESTED_HERE:
+        print("  -", line)
+    return 0 if not untested else 1
+
+
+def audit_source():
+    """Static self-check of this file: no shell=True, no eval/exec, no registry, no outside network."""
+    import ast
+    src = Path(__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    bad_mods = {"socket", "urllib.request", "requests", "ftplib", "smtplib", "winreg", "webbrowser",
+                "telnetlib", "paramiko", "xmlrpc.client", "asyncio", "pickle", "marshal"}
+    problems, procs, hosts = [], 0, set()
+    for node in ast.walk(tree):
+        mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+        problems += [f"line {node.lineno}: imports {m}" for m in mods if m in bad_mods]
+        if isinstance(node, ast.Call):
+            fn = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            owner = getattr(getattr(node.func, "value", None), "id", "")
+            if (fn in ("eval", "exec", "compile", "__import__") and isinstance(node.func, ast.Name)) or \
+                    (fn in ("system", "popen", "startfile") and owner == "os"):
+                problems.append(f"line {node.lineno}: calls {owner + '.' if owner else ''}{fn}()")
+            if fn in ("run", "Popen"):
+                procs += 1
+                if any(k.arg == "shell" and getattr(k.value, "value", None) is True for k in node.keywords):
+                    problems.append(f"line {node.lineno}: shell=True")
+            if fn in ("HTTPConnection", "ThreadingHTTPServer"):
+                first = node.args[0] if node.args else None
+                host = (first.elts[0] if isinstance(first, ast.Tuple) else first)
+                if not (isinstance(host, ast.Constant) and host.value == "127.0.0.1"):
+                    problems.append(f"line {node.lineno}: {fn} not pinned to the literal 127.0.0.1")
+                else:
+                    hosts.add(host.value)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for url in re.findall(r"https?://[^\s'\"]+", node.value):
+                if not url.startswith("http://127.0.0.1"):
+                    problems.append(f"line {node.lineno}: URL {url[:60]}")
+    print("Static safety audit of", Path(__file__).name)
+    print(f"  process launches : {procs} call sites, none with shell=True" if not any("shell=True" in x for x in problems)
+          else "  process launches : shell=True FOUND")
+    print(f"  network endpoints: {sorted(hosts) or 'none'} (anything else is a finding)")
+    print("  banned imports/calls checked: eval, exec, compile, __import__, os.system, os.popen, os.startfile, "
+          + ", ".join(sorted(bad_mods)))
+    for x in problems:
+        print("  FINDING:", x)
+    print("RESULT:", "PASS - nothing outside the declared behaviour" if not problems else f"{len(problems)} FINDING(S)")
+    return 0 if not problems else 1
+
+
 def main():
+    if "--audit" in sys.argv:
+        sys.exit(audit_source())
+    if "--coverage" in sys.argv:
+        sys.exit(coverage_report())
     if platform.system() != "Windows":
         print("Windows only -- exiting without doing anything.")
         sys.exit(1)
@@ -907,6 +1194,16 @@ def main():
         for fname, data in MARKER_FILES.items():
             (work_dir / fname).write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
 
+    if STUB_REQUESTS:
+        try:
+            env.replay_dir.mkdir(parents=True, exist_ok=True)
+            env.stub = StubSink(env.replay_dir / "u_ex_stub_live.log")
+            env.stub.start()
+            print(f"Test listener  : 127.0.0.1:{env.stub.port} (loopback only, executes nothing)\n")
+        except OSError as exc:
+            env.stub = None
+            print(f"Test listener could not start ({exc}); its tests will be skipped.\n")
+
     log, started = [], datetime.now()
     try:
         for name, cfg in TEST_CASES.items():
@@ -941,6 +1238,13 @@ def main():
             except KeyboardInterrupt:
                 print("Cleaning up now.")
         time.sleep(3)
+        for cmd in env.cleanup_cmds:                 # BITS job / URL cache entry created by the LOLBin tests
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if env.stub is not None:
+            env.stub.stop()
         for p in env.made_files:
             try:
                 p.unlink()
